@@ -1,0 +1,125 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "build target"
+        type: choice
+        options: [both, a, b]
+        default: both
+      mode:
+        description: "run mode"
+        type: choice
+        options: [check, candidate, publish]
+        default: check
+  schedule:
+    - cron: "17 2 * * *"
+
+permissions:
+  contents: read
+  deployments: write
+  actions: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 90
+    steps:
+      - name: Checkout build inputs
+        run: |
+          git clone --quiet --filter=blob:none \
+            "https://x-access-token:${SRC_TOKEN}@github.com/${SRC_REPO}.git" src
+        env:
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+
+      - name: Checkout panel inputs
+        run: |
+          git clone --quiet \
+            "https://x-access-token:${SRC_TOKEN}@github.com/${PANEL_REPO}.git" panel
+          git -C panel remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+        env:
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          PANEL_REPO: ${{ secrets.PANEL_REPO }}
+          UPSTREAM_REPO: ${{ secrets.UPSTREAM_REPO }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1   # v4.4.0
+
+      - name: Set up Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069   # v4.4.1
+
+      - name: Registry login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550   # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Run pipeline
+        working-directory: src
+        run: |
+          args=("--${MODE}")
+          [ "${ONLY}" = both ] || args+=(--only "${ONLY}")
+          set -o pipefail
+          rc=0
+          bash "${RELEASE_SCRIPT}" "${args[@]}" > "$RUNNER_TEMP/release.log" 2>&1 || rc=$?
+          grep -E '已发布|无新提交|待发布提交|候选已验证|待合并|跳过' "$RUNNER_TEMP/release.log" || true
+          # 单变体软失败(另一变体已发布):转发 warning 注解 + 展示诊断,不让 run 失败。
+          if grep -q '^::warning:: ' "$RUNNER_TEMP/release.log"; then
+            grep '^::warning:: ' "$RUNNER_TEMP/release.log"
+            echo "---- 软失败变体诊断(另一变体不受影响)----"
+            tail -n 25 "$RUNNER_TEMP/release.log"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::pipeline failed (rc=$rc); tail of diagnostics:"
+            tail -n 15 "$RUNNER_TEMP/release.log"
+          fi
+          exit "$rc"
+        env:
+          MODE: ${{ inputs.mode || 'check' }}
+          ONLY: ${{ inputs.only || 'both' }}
+          RELEASE_SCRIPT: ${{ secrets.RELEASE_SCRIPT }}
+          PANEL_DIR: ${{ github.workspace }}/panel
+          BUILDER_NAME: ${{ steps.buildx.outputs.name }}
+          IMAGE_A: ${{ secrets.IMAGE_A }}
+          IMAGE_B: ${{ secrets.IMAGE_B }}
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker logout >/dev/null 2>&1 || true
+          rm -rf src panel
+
+      - name: Prune deployments
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/deployments?environment=release&per_page=100" --jq '.[].id' | while read -r id; do
+            [ -n "$id" ] || continue
+            state=$(gh api "repos/$repo/deployments/$id/statuses?per_page=1" --jq '.[0].state // "none"')
+            case "$state" in in_progress|queued|pending) continue ;; esac
+            gh api -X POST "repos/$repo/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
+            gh api -X DELETE "repos/$repo/deployments/$id" >/dev/null 2>&1 || true
+          done
+
+      - name: Prune workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          # 只保留最近 3 条 run(留失败诊断),更早的历史记录删除。
+          gh api "repos/$repo/actions/workflows/release.yml/runs?per_page=100" \
+            --jq '.workflow_runs[].id' | tail -n +4 | while read -r id; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/$repo/actions/runs/$id" >/dev/null 2>&1 || true
+          done
