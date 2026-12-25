@@ -13,13 +13,9 @@ on:
         type: choice
         options: [check, candidate, publish]
         default: check
-  schedule:
-    - cron: "17 2 * * *"
 
 permissions:
   contents: read
-  deployments: write
-  actions: write
 
 concurrency:
   group: release
@@ -27,99 +23,179 @@ concurrency:
 
 jobs:
   release:
+    if: >-
+      github.repository == 'LOVECHEN/link-ci' &&
+      github.repository_owner == 'LOVECHEN' &&
+      github.actor == 'LOVECHEN' &&
+      github.triggering_actor == 'LOVECHEN' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 90
     steps:
-      - name: Checkout build inputs
-        run: |
-          git clone --quiet --filter=blob:none \
-            "https://x-access-token:${SRC_TOKEN}@github.com/${SRC_REPO}.git" src
+      - name: Checkout pinned inputs
+        shell: bash
         env:
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
           SRC_REPO: ${{ secrets.SRC_REPO }}
-
-      - name: Checkout panel inputs
-        run: |
-          git clone --quiet \
-            "https://x-access-token:${SRC_TOKEN}@github.com/${PANEL_REPO}.git" panel
-          git -C panel remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-        env:
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
           PANEL_REPO: ${{ secrets.PANEL_REPO }}
           UPSTREAM_REPO: ${{ secrets.UPSTREAM_REPO }}
+          SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+          PANEL_READ_KEY: ${{ secrets.PANEL_READ_KEY }}
+          SOURCE_SHA: ${{ vars.SOURCE_SHA }}
+          PANEL_SHA: ${{ vars.PANEL_SHA }}
+          UPSTREAM_SHA: ${{ vars.UPSTREAM_SHA }}
+        run: |
+          umask 077
+          RUN_DIR="$RUNNER_TEMP/link-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -- "$RUN_DIR"
+          printf 'RUN_DIR=%s\nTMPDIR=%s\n' "$RUN_DIR" "$RUN_DIR" >> "$GITHUB_ENV"
+          for pin in "$SOURCE_SHA" "$PANEL_SHA" "$UPSTREAM_SHA"; do
+            [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Missing or invalid source pin"; exit 1; }
+          done
+          for repo in "$SRC_REPO" "$PANEL_REPO" "$UPSTREAM_REPO"; do
+            [[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
+          done
+          [[ -n "$SOURCE_READ_KEY" && -n "$PANEL_READ_KEY" ]] || exit 1
+          printf '%s\n' "$SOURCE_READ_KEY" > "$RUN_DIR/source.key"
+          printf '%s\n' "$PANEL_READ_KEY" > "$RUN_DIR/panel.key"
+          unset SOURCE_READ_KEY PANEL_READ_KEY
+
+          checkout() {
+            local dir=$1 repo=$2 pin=$3 key=$4
+            local ssh="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUN_DIR/known_hosts -o IdentitiesOnly=yes -i $key"
+            git init --quiet "$dir" &&
+              git -C "$dir" -c "core.sshCommand=$ssh" fetch --quiet --no-tags "git@github.com:$repo.git" "$pin" &&
+              git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD &&
+              [[ "$(git -C "$dir" rev-parse HEAD)" = "$pin" ]]
+          }
+
+          if ! (
+            curl -fsS --max-time 30 https://api.github.com/meta |
+              jq -er '.ssh_keys[] | "github.com " + .' > "$RUN_DIR/known_hosts" &&
+            checkout "$RUN_DIR/source" "$SRC_REPO" "$SOURCE_SHA" "$RUN_DIR/source.key" &&
+            checkout "$RUN_DIR/panel" "$PANEL_REPO" "$PANEL_SHA" "$RUN_DIR/panel.key" &&
+            # The release script reads the pinned Pro snapshot without credentials.
+            git -C "$RUN_DIR/panel" update-ref refs/heads/snell "$PANEL_SHA" &&
+            git -C "$RUN_DIR/panel" remote add origin "$RUN_DIR/panel" &&
+            git -C "$RUN_DIR/panel" remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          ) > "$RUN_DIR/checkout.log" 2>&1; then
+            echo "::error::Pinned source checkout failed"
+            exit 1
+          fi
+          rm -f -- "$RUN_DIR/source.key" "$RUN_DIR/panel.key" "$RUN_DIR/known_hosts"
+          echo "Pinned source checkout passed"
+
+      - name: Verify release tooling
+        shell: bash
+        run: |
+          cd "$RUN_DIR/source"
+          if ! (
+            for script in linkpro/*.sh; do bash -n "$script" || exit; done
+            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s linkpro -p 'test_*.py'
+          ) > "$RUN_DIR/tooling-tests.log" 2>&1; then
+            echo "::error::Release tooling tests failed"
+            exit 1
+          fi
+          echo "Release tooling tests passed"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1   # v4.4.0
+        if: inputs.mode != 'check'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Buildx
+        if: inputs.mode != 'check'
         id: buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069   # v4.4.1
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Verify Pro panel regressions
+        id: pro-tests
+        if: inputs.mode != 'check' && inputs.only != 'a'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          docker run --rm -v "$RUN_DIR/panel:/source:ro" node:26-alpine sh -ec '
+            mkdir -p /work/frontend /work/internal/web/translation
+            cp -R /source/frontend/. /work/frontend/
+            cp -R /source/internal/web/translation/. /work/internal/web/translation/
+            cd /work/frontend
+            npm ci --no-audit --no-fund
+            npm run typecheck
+            npx --no-install vitest run src/test/snell-legacy-form.test.tsx src/test/snell-shadowtls.test.ts
+          ' > "$RUN_DIR/frontend-tests.log" 2>&1
+          ui_status=$?
+          docker run --rm -v "$RUN_DIR/panel:/source:ro" -e GOTOOLCHAIN=auto golang:alpine sh -ec '
+            apk add --no-cache build-base git
+            mkdir -p /work/internal/web/dist
+            cp -R /source/internal /source/go.mod /source/go.sum /work/
+            touch /work/internal/web/dist/.gitkeep
+            cd /work
+            go test -count=1 -v -run "SnellInboundSaveUsesSidecarValidation|TestSnell|TestShadowTLS" \
+              ./internal/web/service ./internal/sub ./internal/snell > /tmp/pro-go-test.log 2>&1
+            grep -q "^--- PASS: TestSnellInboundSaveUsesSidecarValidation " /tmp/pro-go-test.log
+          ' > "$RUN_DIR/backend-tests.log" 2>&1
+          go_status=$?
+          printf 'Pro regression status: frontend=%d backend=%d\n' "$ui_status" "$go_status"
+          if (( ui_status != 0 || go_status != 0 )); then
+            echo "::error::Pro regressions failed"
+            exit 1
+          fi
 
       - name: Registry login
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550   # v4.8.0
+        if: inputs.mode != 'check'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Run pipeline
-        working-directory: src
-        run: |
-          args=("--${MODE}")
-          [ "${ONLY}" = both ] || args+=(--only "${ONLY}")
-          set -o pipefail
-          rc=0
-          bash "${RELEASE_SCRIPT}" "${args[@]}" > "$RUNNER_TEMP/release.log" 2>&1 || rc=$?
-          grep -E '已发布|无新提交|待发布提交|候选已验证|待合并|跳过' "$RUNNER_TEMP/release.log" || true
-          # 单变体软失败(另一变体已发布):转发 warning 注解 + 展示诊断,不让 run 失败。
-          if grep -q '^::warning:: ' "$RUNNER_TEMP/release.log"; then
-            grep '^::warning:: ' "$RUNNER_TEMP/release.log"
-            echo "---- 软失败变体诊断(另一变体不受影响)----"
-            tail -n 25 "$RUNNER_TEMP/release.log"
-          fi
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::pipeline failed (rc=$rc); tail of diagnostics:"
-            tail -n 15 "$RUNNER_TEMP/release.log"
-          fi
-          exit "$rc"
+      - name: Run release and verification gates
+        shell: bash
         env:
-          MODE: ${{ inputs.mode || 'check' }}
-          ONLY: ${{ inputs.only || 'both' }}
+          MODE: ${{ inputs.mode }}
+          ONLY: ${{ inputs.only }}
           RELEASE_SCRIPT: ${{ secrets.RELEASE_SCRIPT }}
-          PANEL_DIR: ${{ github.workspace }}/panel
           BUILDER_NAME: ${{ steps.buildx.outputs.name }}
           IMAGE_A: ${{ secrets.IMAGE_A }}
           IMAGE_B: ${{ secrets.IMAGE_B }}
-
-      - name: Cleanup
-        if: always()
+          EXPECTED_PANEL_SHA: ${{ vars.PANEL_SHA }}
+          EXPECTED_UPSTREAM_SHA: ${{ vars.UPSTREAM_SHA }}
+          PRO_TESTS: ${{ steps.pro-tests.outcome }}
         run: |
+          case "$ONLY" in
+            both) targets=(a b) ;;
+            a|b) targets=("$ONLY") ;;
+            *) exit 1 ;;
+          esac
+          case "$MODE" in check|candidate|publish) ;; *) exit 1 ;; esac
+          case "$RELEASE_SCRIPT" in linkpro/release.sh|./linkpro/release.sh) ;; *) exit 1 ;; esac
+          cd "$RUN_DIR/source"
+          export PANEL_DIR="$RUN_DIR/panel"
+          overall=0
+          for target in "${targets[@]}"; do
+            if [[ "$target" = b && "$MODE" != check && "$PRO_TESTS" != success ]]; then
+              echo "::error::Pro release blocked by prerequisite failure"
+              overall=1
+              continue
+            fi
+            rc=0
+            bash "$RELEASE_SCRIPT" "--$MODE" --only "$target" > "$RUN_DIR/release-$target.log" 2>&1 || rc=$?
+            if (( rc )); then
+              printf '::error::Release target %s failed (exit %d)\n' "$target" "$rc"
+              overall=1
+            elif grep -q '无新提交，跳过构建和发布' "$RUN_DIR/release-$target.log"; then
+              printf 'Target %s: unchanged\n' "$target"
+            else
+              printf 'Target %s: %s passed\n' "$target" "$MODE"
+            fi
+          done
+          exit "$overall"
+
+      - name: Remove runner checkout, credentials and logs
+        if: always()
+        shell: bash
+        run: |
+          expected="$RUNNER_TEMP/link-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "${RUN_DIR:-}" = "$expected" && -d "$RUN_DIR" ]] || exit 0
           docker logout >/dev/null 2>&1 || true
-          rm -rf src panel
-
-      - name: Prune deployments
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          repo="$GITHUB_REPOSITORY"
-          gh api "repos/$repo/deployments?environment=release&per_page=100" --jq '.[].id' | while read -r id; do
-            [ -n "$id" ] || continue
-            state=$(gh api "repos/$repo/deployments/$id/statuses?per_page=1" --jq '.[0].state // "none"')
-            case "$state" in in_progress|queued|pending) continue ;; esac
-            gh api -X POST "repos/$repo/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
-            gh api -X DELETE "repos/$repo/deployments/$id" >/dev/null 2>&1 || true
-          done
-
-      - name: Prune workflow runs
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          repo="$GITHUB_REPOSITORY"
-          # 只保留最近 3 条 run(留失败诊断),更早的历史记录删除。
-          gh api "repos/$repo/actions/workflows/release.yml/runs?per_page=100" \
-            --jq '.workflow_runs[].id' | tail -n +4 | while read -r id; do
-            [ -n "$id" ] || continue
-            gh api -X DELETE "repos/$repo/actions/runs/$id" >/dev/null 2>&1 || true
-          done
+          sudo rm -rf -- "$RUN_DIR"
