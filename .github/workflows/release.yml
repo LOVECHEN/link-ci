@@ -104,6 +104,7 @@ jobs:
           LINK_VERSION: ${{ needs.pins.outputs.version }}
           EXPECTED_PANEL_SHA: ${{ needs.pins.outputs.panel }}
           EXPECTED_UPSTREAM_SHA: ${{ needs.pins.outputs.upstream }}
+          LINK_REQUIRE_EXISTING_CANDIDATE: ${{ inputs.reuse_candidate && 'true' || 'false' }}
         run: bash scripts/run-release.sh plan
 
       - name: Verify private release tooling
