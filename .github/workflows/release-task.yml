@@ -189,7 +189,9 @@ jobs:
             elif grep -Eq '指纹门禁通过' "$log"; then
               if grep -Eq 'failed to build|failed to solve' "$log"; then
                 echo "Container build or exporter failed"
-                grep -oE 'exit code: [0-9]+' "$log" | sort -u || true
+                grep -Ei 'ERROR:|failed|exit code:|denied|timeout' "$log" |
+                  grep -oEi 'exit code: [0-9]+|[45][0-9]{2} (Unauthorized|Forbidden|Not Found|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout)|failed to read dockerfile|failed to load cache key|failed to compute cache key|failed to calculate checksum|failed to fetch anonymous token|failed to fetch oauth token|unexpected status code|unexpected status from|insufficient_scope|invalid reference format|invalid response status|returned a non-zero code|failed to authorize|failed to authenticate|permission denied|operation not permitted|not found|not in the build context|no match for platform|no matching manifest|context deadline exceeded|unexpected EOF|temporary failure in name resolution|connection (refused|reset|timed out)|failed to copy|failed to pull|failed to mount|failed to dial|no space left on device|network is unreachable|rpc error: code = (Unknown|NotFound|Unavailable|PermissionDenied)|proxyconnect tcp|maximum depth exceeded|too many open files|invalid transport|invalid auth configuration|not a directory|is a directory|not a valid repository|symlink|interactive authentication|requires exactly [0-9]+ argument|not implemented|not supported|not running|builder .* does not exist' |
+                  sed -E 's/builder .* does not exist/builder does not exist/' | sort -fu || true
               else
                 echo "Image validation or promotion failed after source preparation"
               fi
