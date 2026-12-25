@@ -33,6 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.only == 'a' && '["a"]' || inputs.only == 'b' && '["b"]' || '["a","b"]') }}
     steps:
       - name: Checkout pinned inputs
         shell: bash
@@ -110,7 +114,7 @@ jobs:
 
       - name: Verify Pro panel regressions
         id: pro-tests
-        if: inputs.mode != 'check' && inputs.only != 'a'
+        if: inputs.mode != 'check' && matrix.target == 'b'
         continue-on-error: true
         shell: bash
         run: |
@@ -153,7 +157,7 @@ jobs:
         shell: bash
         env:
           MODE: ${{ inputs.mode }}
-          ONLY: ${{ inputs.only }}
+          ONLY: ${{ matrix.target }}
           RELEASE_SCRIPT: ${{ secrets.RELEASE_SCRIPT }}
           BUILDER_NAME: ${{ steps.buildx.outputs.name }}
           IMAGE_A: ${{ secrets.IMAGE_A }}
