@@ -80,9 +80,6 @@ jobs:
     env:
       MODE: ${{ inputs.mode || 'check' }}
       TARGET: ${{ matrix.target }}
-      LINK_VERSION: ${{ needs.pins.outputs.version }}
-      EXPECTED_PANEL_SHA: ${{ needs.pins.outputs.panel }}
-      EXPECTED_UPSTREAM_SHA: ${{ needs.pins.outputs.upstream }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +101,9 @@ jobs:
           RELEASE_SCRIPT: ${{ secrets.RELEASE_SCRIPT }}
           IMAGE_A: ${{ secrets.IMAGE_A }}
           IMAGE_B: ${{ secrets.IMAGE_B }}
+          LINK_VERSION: ${{ needs.pins.outputs.version }}
+          EXPECTED_PANEL_SHA: ${{ needs.pins.outputs.panel }}
+          EXPECTED_UPSTREAM_SHA: ${{ needs.pins.outputs.upstream }}
         run: bash scripts/run-release.sh plan
 
       - name: Verify private release tooling
@@ -114,6 +114,7 @@ jobs:
             for script in linkpro/*.sh; do bash -n "$script" || exit; done
             PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s linkpro -p 'test_*.py'
           ) > "$RUN_DIR/tooling-tests.log" 2>&1; then
+            grep -E '^(FAIL|ERROR): test_[a-z0-9_]+ \(test_(build|release)\.[A-Za-z0-9_.]+\)$' "$RUN_DIR/tooling-tests.log" || true
             echo '::error::Release tooling tests failed.'
             exit 1
           fi
@@ -142,6 +143,9 @@ jobs:
           BUILDER_NAME: ${{ steps.buildx.outputs.name }}
           IMAGE_A: ${{ secrets.IMAGE_A }}
           IMAGE_B: ${{ secrets.IMAGE_B }}
+          LINK_VERSION: ${{ needs.pins.outputs.version }}
+          EXPECTED_PANEL_SHA: ${{ needs.pins.outputs.panel }}
+          EXPECTED_UPSTREAM_SHA: ${{ needs.pins.outputs.upstream }}
           LINK_REQUIRE_EXISTING_CANDIDATE: ${{ inputs.reuse_candidate && 'true' || 'false' }}
         run: bash scripts/run-release.sh release
 
