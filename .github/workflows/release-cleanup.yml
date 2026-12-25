@@ -1,0 +1,83 @@
+name: release cleanup
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'LOVECHEN/link-ci' &&
+      github.repository_owner == 'LOVECHEN' &&
+      github.event.workflow_run.head_repository.full_name == 'LOVECHEN/link-ci' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.actor.login == 'LOVECHEN' &&
+      github.event.workflow_run.triggering_actor.login == 'LOVECHEN' &&
+      (github.event.workflow_run.event == 'workflow_dispatch' ||
+       github.event.workflow_run.event == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      deployments: write
+    steps:
+      - name: Summarize and delete only the completed release run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          repo=LOVECHEN/link-ci
+          endpoint="repos/$repo/actions/runs/$RUN_ID"
+
+          get_run() {
+            gh api "$endpoint" | jq -ce --argjson id "$RUN_ID" --argjson attempt "$RUN_ATTEMPT" '
+              select(.id == $id and .run_attempt == $attempt and .status == "completed"
+                and .path == ".github/workflows/release.yml" and .head_branch == "main"
+                and .repository.full_name == "LOVECHEN/link-ci"
+                and .head_repository.full_name == "LOVECHEN/link-ci"
+                and .actor.login == "LOVECHEN" and .triggering_actor.login == "LOVECHEN"
+                and (.event == "workflow_dispatch" or .event == "schedule"))'
+          }
+          run=$(get_run)
+          sha=$(jq -r .head_sha <<< "$run")
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          jobs=$(gh api "$endpoint/attempts/$RUN_ATTEMPT/jobs?per_page=100")
+          # A run of the older workflow might have completed during the migration.
+          if ! jq -e 'any(.jobs[]; .name == "Pin release inputs")' <<< "$jobs" >/dev/null; then
+            echo "Not a run of the current release workflow; retained."
+            exit 0
+          fi
+          {
+            printf 'Release run %s (%s)\n\n' "$RUN_ID" "$(jq -r .conclusion <<< "$run")"
+            jq -r '.jobs[] | select(.name == "Pin release inputs" or .name == "release (a)" or .name == "release (b)") | "\(.name): \(.conclusion)"' <<< "$jobs"
+            gh run view "$RUN_ID" -R "$repo" --attempt "$RUN_ATTEMPT" --log |
+              awk -F '\t' '$NF ~ /^Target [ab]: (unchanged; build skipped|source changes detected|upstream merge required|publish passed|candidate passed)\.$/ {print $NF}' || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          run_url="https://github.com/$repo/actions/runs/$RUN_ID"
+          removed=0
+          deployment_ids=$(gh api --paginate "repos/$repo/deployments?environment=release&sha=$sha&per_page=100" --jq '.[].id')
+          for id in $deployment_ids; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            statuses=$(gh api "repos/$repo/deployments/$id/statuses?per_page=100")
+            if jq -e --arg url "$run_url" '
+              any(.[]; any([.log_url // "", .target_url // ""][];
+                . == $url or startswith($url + "/")))' <<< "$statuses" >/dev/null; then
+              if [ "$(jq -r '.[0].state' <<< "$statuses")" != inactive ]; then
+                gh api --silent -X POST "repos/$repo/deployments/$id/statuses" -f state=inactive
+              fi
+              gh api --silent -X DELETE "repos/$repo/deployments/$id"
+              removed=$((removed + 1))
+            fi
+          done
+          get_run >/dev/null
+          gh api --silent -X DELETE "$endpoint"
+          printf '\nDeleted release run %s and %s matching deployment records.\n' "$RUN_ID" "$removed" | tee -a "$GITHUB_STEP_SUMMARY"
