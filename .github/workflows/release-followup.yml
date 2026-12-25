@@ -1,0 +1,282 @@
+name: Link update and validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "build target"
+        type: choice
+        options: [both, a, b]
+        default: both
+      mode:
+        description: "run mode"
+        type: choice
+        options: [check, candidate, publish, diagnose]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.mode == 'diagnose' && 'release-diagnostic' || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'LOVECHEN/link-ci' &&
+      github.repository_owner == 'LOVECHEN' &&
+      github.actor == 'LOVECHEN' &&
+      github.triggering_actor == 'LOVECHEN' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.only == 'a' && '["a"]' || inputs.only == 'b' && '["b"]' || '["a","b"]') }}
+    steps:
+      - name: Checkout pinned inputs
+        shell: bash
+        env:
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          PANEL_REPO: ${{ secrets.PANEL_REPO }}
+          UPSTREAM_REPO: ${{ secrets.UPSTREAM_REPO }}
+          SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+          PANEL_READ_KEY: ${{ secrets.PANEL_READ_KEY }}
+          SOURCE_SHA: ${{ vars.SOURCE_SHA }}
+          PANEL_SHA: ${{ vars.PANEL_SHA }}
+          UPSTREAM_SHA: ${{ vars.UPSTREAM_SHA }}
+        run: |
+          umask 077
+          RUN_DIR="$RUNNER_TEMP/link-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -- "$RUN_DIR"
+          printf 'RUN_DIR=%s\nTMPDIR=%s\n' "$RUN_DIR" "$RUN_DIR" >> "$GITHUB_ENV"
+          for pin in "$SOURCE_SHA" "$PANEL_SHA" "$UPSTREAM_SHA"; do
+            [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Missing or invalid source pin"; exit 1; }
+          done
+          for repo in "$SRC_REPO" "$PANEL_REPO" "$UPSTREAM_REPO"; do
+            [[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
+          done
+          [[ -n "$SOURCE_READ_KEY" && -n "$PANEL_READ_KEY" ]] || exit 1
+          printf '%s\n' "$SOURCE_READ_KEY" > "$RUN_DIR/source.key"
+          printf '%s\n' "$PANEL_READ_KEY" > "$RUN_DIR/panel.key"
+          unset SOURCE_READ_KEY PANEL_READ_KEY
+
+          checkout() {
+            local dir=$1 repo=$2 pin=$3 key=$4
+            local ssh="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUN_DIR/known_hosts -o IdentitiesOnly=yes -i $key"
+            git init --quiet "$dir" &&
+              git -C "$dir" -c "core.sshCommand=$ssh" fetch --quiet --no-tags "git@github.com:$repo.git" "$pin" &&
+              git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD &&
+              [[ "$(git -C "$dir" rev-parse HEAD)" = "$pin" ]]
+          }
+
+          if ! (
+            curl -fsS --max-time 30 https://api.github.com/meta |
+              jq -er '.ssh_keys[] | "github.com " + .' > "$RUN_DIR/known_hosts" &&
+            checkout "$RUN_DIR/source" "$SRC_REPO" "$SOURCE_SHA" "$RUN_DIR/source.key" &&
+            checkout "$RUN_DIR/panel" "$PANEL_REPO" "$PANEL_SHA" "$RUN_DIR/panel.key" &&
+            # The release script reads the pinned Pro snapshot without credentials.
+            git -C "$RUN_DIR/panel" update-ref refs/heads/snell "$PANEL_SHA" &&
+            git -C "$RUN_DIR/panel" remote add origin "$RUN_DIR/panel" &&
+            git -C "$RUN_DIR/panel" remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          ) > "$RUN_DIR/checkout.log" 2>&1; then
+            echo "::error::Pinned source checkout failed"
+            exit 1
+          fi
+          rm -f -- "$RUN_DIR/source.key" "$RUN_DIR/panel.key" "$RUN_DIR/known_hosts"
+          echo "Pinned source checkout passed"
+
+      - name: Verify release tooling
+        shell: bash
+        run: |
+          cd "$RUN_DIR/source"
+          if ! (
+            for script in linkpro/*.sh; do bash -n "$script" || exit; done
+            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s linkpro -p 'test_*.py'
+          ) > "$RUN_DIR/tooling-tests.log" 2>&1; then
+            echo "::error::Release tooling tests failed"
+            exit 1
+          fi
+          echo "Release tooling tests passed"
+
+      - name: Set up QEMU
+        if: inputs.mode != 'check'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Buildx
+        if: inputs.mode != 'check'
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Verify Pro panel regressions
+        id: pro-tests
+        if: (inputs.mode == 'publish' || inputs.mode == 'candidate') && matrix.target == 'b'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          docker run --rm -v "$RUN_DIR/panel:/source:ro" node:26-alpine sh -ec '
+            mkdir -p /work/frontend /work/internal/web/translation
+            cp -R /source/frontend/. /work/frontend/
+            cp -R /source/internal/web/translation/. /work/internal/web/translation/
+            cd /work/frontend
+            npm ci --no-audit --no-fund
+            npm run typecheck
+            npx --no-install vitest run src/test/snell-legacy-form.test.tsx src/test/snell-shadowtls.test.ts src/test/client-subscription-download.test.tsx
+          ' > "$RUN_DIR/frontend-tests.log" 2>&1
+          ui_status=$?
+          docker run --rm -v "$RUN_DIR/panel:/source:ro" -e GOTOOLCHAIN=auto golang:alpine sh -ec '
+            apk add --no-cache build-base git
+            mkdir -p /work/internal/web/dist
+            cp -R /source/internal /source/go.mod /source/go.sum /work/
+            touch /work/internal/web/dist/.gitkeep
+            cd /work
+            go test -count=1 -v -run "SnellInboundSaveUsesSidecarValidation|TestSnell|TestShadowTLS|TestServerRenderSubscriptionDownload_DefaultAndFormats" \
+              ./internal/web/service ./internal/sub ./internal/snell > /tmp/pro-go-test.log 2>&1
+            grep -q "^--- PASS: TestSnellInboundSaveUsesSidecarValidation " /tmp/pro-go-test.log
+          ' > "$RUN_DIR/backend-tests.log" 2>&1
+          go_status=$?
+          printf 'Pro regression status: frontend=%d backend=%d\n' "$ui_status" "$go_status"
+          if (( ui_status != 0 || go_status != 0 )); then
+            echo "::error::Pro regressions failed"
+            exit 1
+          fi
+
+      - name: Registry login
+        if: inputs.mode != 'check'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Run release and verification gates
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          ONLY: ${{ matrix.target }}
+          RELEASE_SCRIPT: ${{ secrets.RELEASE_SCRIPT }}
+          BUILDER_NAME: ${{ steps.buildx.outputs.name }}
+          IMAGE_A: ${{ secrets.IMAGE_A }}
+          IMAGE_B: ${{ secrets.IMAGE_B }}
+          EXPECTED_PANEL_SHA: ${{ vars.PANEL_SHA }}
+          EXPECTED_UPSTREAM_SHA: ${{ vars.UPSTREAM_SHA }}
+          PRO_TESTS: ${{ steps.pro-tests.outcome }}
+          LINK_VERSION: ${{ vars.RELEASE_VERSION }}
+        run: |
+          case "$ONLY" in
+            both) targets=(a b) ;;
+            a|b) targets=("$ONLY") ;;
+            *) exit 1 ;;
+          esac
+          case "$MODE" in check|candidate|publish|diagnose) ;; *) exit 1 ;; esac
+          case "$RELEASE_SCRIPT" in linkpro/release.sh|./linkpro/release.sh) ;; *) exit 1 ;; esac
+          cd "$RUN_DIR/source"
+          export PANEL_DIR="$RUN_DIR/panel"
+          overall=0
+          report_failure() {
+            local log=$1
+            if grep -Eqi 'rate limit|toomanyrequests|too many requests' "$log"; then
+              echo "Registry or upstream rate limit"
+            elif grep -Eqi 'unauthorized|authentication required|denied: requested access' "$log"; then
+              echo "Registry authentication or permissions failure"
+            elif grep -Eqi 'x509:|TLS handshake timeout|: dial tcp|failed to resolve source metadata|network is unreachable' "$log"; then
+              echo "Network, TLS or image download failure"
+            elif grep -Eq '锁定|待合并上游' "$log"; then
+              echo "Pinned input or upstream ancestry mismatch"
+            elif grep -Eq '不是可用的镜像索引|标签无效|无法读取 .*latest|无法读取 .*candidate|标签校验失败' "$log"; then
+              echo "Registry metadata or release tag verification failure"
+            elif grep -Eq 'error TS[0-9]+|TypeScript' "$log"; then
+              echo "Frontend type check failed"
+            elif grep -Eq '指纹门禁通过' "$log"; then
+              if grep -Eq 'failed to build|failed to solve' "$log"; then
+                echo "Container build or exporter failed"
+                grep -Ei 'ERROR:|failed|exit code:|denied|timeout' "$log" |
+                  grep -oEi 'exit code: [0-9]+|[45][0-9]{2} (Unauthorized|Forbidden|Not Found|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout)|failed to read dockerfile|failed to load cache key|failed to compute cache key|failed to calculate checksum|failed to fetch anonymous token|failed to fetch oauth token|unexpected status code|unexpected status from|insufficient_scope|invalid reference format|invalid response status|returned a non-zero code|failed to authorize|failed to authenticate|permission denied|operation not permitted|not found|not in the build context|no match for platform|no matching manifest|context deadline exceeded|unexpected EOF|temporary failure in name resolution|connection (refused|reset|timed out)|failed to copy|failed to pull|failed to mount|failed to dial|no space left on device|network is unreachable|rpc error: code = (Unknown|NotFound|Unavailable|PermissionDenied)|proxyconnect tcp|maximum depth exceeded|too many open files|invalid transport|invalid auth configuration|not a directory|is a directory|not a valid repository|symlink|interactive authentication|requires exactly [0-9]+ argument|not implemented|not supported|not running|builder .* does not exist' |
+                  sed -E 's/builder .* does not exist/builder does not exist/' | sort -fu || true
+              else
+                echo "Image validation or promotion failed after source preparation"
+              fi
+            elif grep -Eq 'Traceback \(most recent call last\)|RuntimeError:|SyntaxError:' "$log"; then
+              echo "Source preparation failed"
+            elif grep -Eq 'FAIL|apk:|Unable to find image' "$log"; then
+              echo "Core test or runner dependency failed"
+            else
+              echo "Release preflight or candidate lookup failed"
+            fi
+          }
+          report_gates() {
+            grep -E '^(release-stage: (source-pins|inspect-latest|core-test|candidate-lookup|source-preparation|build-and-push-candidate|candidate-labels|platform-smoke|header-fallback|pro-upgrade-v2|pro-upgrade-both|link-upgrade|promote-latest)|smoke-platform: (amd64|arm64)|smoke-stage: (version-and-binaries|panel-startup|frontend-asset)|fallback-stage: (seed-database|start-panel|loopback-only|tls-and-redaction|authenticated-vless|verify-persisted-rules))$' "$1" || true
+          }
+
+          if [[ "$MODE" = diagnose ]]; then
+            version=26.12.25
+            if [[ "$ONLY" = a ]]; then
+              image=$IMAGE_A
+              prior="$image@sha256:6006aaa42730e11362bbac10daa186cd0fddf37cec123a4c80a1c39157c75183"
+              old="$image@sha256:b9b57429247ef651a9ebf8e4e999dcfcdb0de4dda48bed426cd47e08f9fd08f6"
+              variant=link
+            else
+              image=$IMAGE_B
+              prior="$image@sha256:92172f494bfafdc3bd3bf9bca368cbc213dd862042fe5cae249e080f3ffc4e66"
+              old="$image@sha256:424a2d96a6df35031b4af6abe62b158f3d8a0bfc69437c1cad42d72cc2fb44c7"
+              variant=linkpro
+            fi
+            pipeline=${RELEASE_SCRIPT%/*}
+            probe_previous() {
+              echo "release-stage: platform-smoke"
+              bash "$pipeline/smoke_link.sh" "$prior" "$version" "$variant" || return
+              echo "release-stage: header-fallback"
+              bash "$pipeline/test_header_page.sh" "$prior" || return
+              if [[ "$variant" = linkpro ]]; then
+                echo "release-stage: pro-upgrade-v2"
+                OLD_IMAGE="$old" UPGRADE_SHADOWTLS_MODE=v2 bash "$pipeline/test_upgrade.sh" "$prior" || return
+                echo "release-stage: pro-upgrade-both"
+                OLD_IMAGE="$old" UPGRADE_SHADOWTLS_MODE=both bash "$pipeline/test_upgrade.sh" "$prior"
+              else
+                echo "release-stage: link-upgrade"
+                bash "$pipeline/test_link_upgrade.sh" "$old" "$prior"
+              fi
+            }
+            status=0
+            probe_previous > "$RUN_DIR/diagnostic.log" 2>&1 || status=$?
+            report_gates "$RUN_DIR/diagnostic.log"
+            if (( status != 0 )); then
+              report_failure "$RUN_DIR/diagnostic.log"
+              printf '::error::Previous candidate validation failed for %s\n' "$ONLY"
+            fi
+            exit "$status"
+          fi
+          [[ "$LINK_VERSION" =~ ^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]] || exit 1
+          for target in "${targets[@]}"; do
+            if [[ "$target" = b && "$MODE" != check && "$PRO_TESTS" != success ]]; then
+              echo "::error::Pro release blocked by prerequisite failure"
+              overall=1
+              continue
+            fi
+            rc=0
+            bash "$RELEASE_SCRIPT" "--$MODE" --only "$target" > "$RUN_DIR/release-$target.log" 2>&1 || rc=$?
+            report_gates "$RUN_DIR/release-$target.log"
+            if (( rc )); then
+              printf '::error::Release target %s failed (exit %d)\n' "$target" "$rc"
+              report_failure "$RUN_DIR/release-$target.log"
+              overall=1
+            elif grep -q '无新提交，跳过构建和发布' "$RUN_DIR/release-$target.log"; then
+              printf 'Target %s: unchanged\n' "$target"
+            else
+              printf 'Target %s: %s passed\n' "$target" "$MODE"
+            fi
+          done
+          exit "$overall"
+
+      - name: Remove runner checkout, credentials and logs
+        if: always()
+        shell: bash
+        run: |
+          expected="$RUNNER_TEMP/link-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "${RUN_DIR:-}" = "$expected" && -d "$RUN_DIR" ]] || exit 0
+          docker logout >/dev/null 2>&1 || true
+          sudo rm -rf -- "$RUN_DIR"
