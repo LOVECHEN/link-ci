@@ -172,6 +172,35 @@ jobs:
           cd "$RUN_DIR/source"
           export PANEL_DIR="$RUN_DIR/panel"
           overall=0
+          report_failure() {
+            local log=$1
+            if grep -Eqi 'rate limit|toomanyrequests|too many requests' "$log"; then
+              echo "Registry or upstream rate limit"
+            elif grep -Eqi 'unauthorized|authentication required|denied: requested access' "$log"; then
+              echo "Registry authentication or permissions failure"
+            elif grep -Eqi 'x509:|TLS handshake timeout|: dial tcp|failed to resolve source metadata|network is unreachable' "$log"; then
+              echo "Network, TLS or image download failure"
+            elif grep -Eq '锁定|待合并上游' "$log"; then
+              echo "Pinned input or upstream ancestry mismatch"
+            elif grep -Eq '不是可用的镜像索引|标签无效|无法读取 .*latest|无法读取 .*candidate|标签校验失败' "$log"; then
+              echo "Registry metadata or release tag verification failure"
+            elif grep -Eq 'error TS[0-9]+|TypeScript' "$log"; then
+              echo "Frontend type check failed"
+            elif grep -Eq '指纹门禁通过' "$log"; then
+              if grep -Eq 'failed to build|failed to solve' "$log"; then
+                echo "Container build or exporter failed"
+                grep -oE 'exit code: [0-9]+' "$log" | sort -u || true
+              else
+                echo "Image validation or promotion failed after source preparation"
+              fi
+            elif grep -Eq 'Traceback \(most recent call last\)|RuntimeError:|SyntaxError:' "$log"; then
+              echo "Source preparation failed"
+            elif grep -Eq 'FAIL|apk:|Unable to find image' "$log"; then
+              echo "Core test or runner dependency failed"
+            else
+              echo "Release preflight or candidate lookup failed"
+            fi
+          }
           for target in "${targets[@]}"; do
             if [[ "$target" = b && "$MODE" != check && "$PRO_TESTS" != success ]]; then
               echo "::error::Pro release blocked by prerequisite failure"
@@ -182,6 +211,7 @@ jobs:
             bash "$RELEASE_SCRIPT" "--$MODE" --only "$target" > "$RUN_DIR/release-$target.log" 2>&1 || rc=$?
             if (( rc )); then
               printf '::error::Release target %s failed (exit %d)\n' "$target" "$rc"
+              report_failure "$RUN_DIR/release-$target.log"
               overall=1
             elif grep -q '无新提交，跳过构建和发布' "$RUN_DIR/release-$target.log"; then
               printf 'Target %s: unchanged\n' "$target"
