@@ -11,7 +11,7 @@ on:
       mode:
         description: "run mode"
         type: choice
-        options: [check, candidate, publish, diagnose]
+        options: [check, candidate, publish, diagnose, revalidate]
         default: check
 
 permissions:
@@ -44,8 +44,7 @@ jobs:
           SRC_REPO: ${{ secrets.SRC_REPO }}
           PANEL_REPO: ${{ secrets.PANEL_REPO }}
           UPSTREAM_REPO: ${{ secrets.UPSTREAM_REPO }}
-          SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
-          PANEL_READ_KEY: ${{ secrets.PANEL_READ_KEY }}
+          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
           SOURCE_SHA: ${{ vars.SOURCE_SHA }}
           PANEL_SHA: ${{ vars.PANEL_SHA }}
           UPSTREAM_SHA: ${{ vars.UPSTREAM_SHA }}
@@ -60,25 +59,30 @@ jobs:
           for repo in "$SRC_REPO" "$PANEL_REPO" "$UPSTREAM_REPO"; do
             [[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
           done
-          [[ -n "$SOURCE_READ_KEY" && -n "$PANEL_READ_KEY" ]] || exit 1
-          printf '%s\n' "$SOURCE_READ_KEY" > "$RUN_DIR/source.key"
-          printf '%s\n' "$PANEL_READ_KEY" > "$RUN_DIR/panel.key"
-          unset SOURCE_READ_KEY PANEL_READ_KEY
+          [[ -n "$SRC_TOKEN" ]] || exit 1
+          cat > "$RUN_DIR/git-askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$SRC_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 0700 "$RUN_DIR/git-askpass"
 
           checkout() {
-            local dir=$1 repo=$2 pin=$3 key=$4
-            local ssh="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUN_DIR/known_hosts -o IdentitiesOnly=yes -i $key"
+            local dir=$1 repo=$2 pin=$3
             git init --quiet "$dir" &&
-              git -C "$dir" -c "core.sshCommand=$ssh" fetch --quiet --no-tags "git@github.com:$repo.git" "$pin" &&
+              LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$RUN_DIR/git-askpass" \
+                git -C "$dir" -c credential.helper= -c http.followRedirects=false \
+                  fetch --quiet --no-tags "https://github.com/$repo.git" "$pin" &&
               git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD &&
               [[ "$(git -C "$dir" rev-parse HEAD)" = "$pin" ]]
           }
 
           if ! (
-            curl -fsS --max-time 30 https://api.github.com/meta |
-              jq -er '.ssh_keys[] | "github.com " + .' > "$RUN_DIR/known_hosts" &&
-            checkout "$RUN_DIR/source" "$SRC_REPO" "$SOURCE_SHA" "$RUN_DIR/source.key" &&
-            checkout "$RUN_DIR/panel" "$PANEL_REPO" "$PANEL_SHA" "$RUN_DIR/panel.key" &&
+            checkout "$RUN_DIR/source" "$SRC_REPO" "$SOURCE_SHA" &&
+            checkout "$RUN_DIR/panel" "$PANEL_REPO" "$PANEL_SHA" &&
             # The release script reads the pinned Pro snapshot without credentials.
             git -C "$RUN_DIR/panel" update-ref refs/heads/snell "$PANEL_SHA" &&
             git -C "$RUN_DIR/panel" remote add origin "$RUN_DIR/panel" &&
@@ -87,7 +91,8 @@ jobs:
             echo "::error::Pinned source checkout failed"
             exit 1
           fi
-          rm -f -- "$RUN_DIR/source.key" "$RUN_DIR/panel.key" "$RUN_DIR/known_hosts"
+          unset SRC_TOKEN
+          rm -f -- "$RUN_DIR/git-askpass"
           echo "Pinned source checkout passed"
 
       - name: Verify release tooling
@@ -114,7 +119,7 @@ jobs:
 
       - name: Verify Pro panel regressions
         id: pro-tests
-        if: (inputs.mode == 'publish' || inputs.mode == 'candidate') && matrix.target == 'b'
+        if: (inputs.mode == 'publish' || inputs.mode == 'candidate' || inputs.mode == 'revalidate') && matrix.target == 'b'
         continue-on-error: true
         shell: bash
         run: |
@@ -172,7 +177,11 @@ jobs:
             a|b) targets=("$ONLY") ;;
             *) exit 1 ;;
           esac
-          case "$MODE" in check|candidate|publish|diagnose) ;; *) exit 1 ;; esac
+          case "$MODE" in
+            check|candidate|publish|diagnose) ;;
+            revalidate) export LINK_REQUIRE_EXISTING_CANDIDATE=true; MODE=publish ;;
+            *) exit 1 ;;
+          esac
           case "$RELEASE_SCRIPT" in linkpro/release.sh|./linkpro/release.sh) ;; *) exit 1 ;; esac
           cd "$RUN_DIR/source"
           export PANEL_DIR="$RUN_DIR/panel"
