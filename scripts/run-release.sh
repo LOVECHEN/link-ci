@@ -18,13 +18,23 @@ classify_failure() {
   elif grep -Eqi 'i/o timeout|TLS handshake timeout|context deadline exceeded|connection reset|network is unreachable|temporary failure in name resolution|failed to resolve source metadata|unexpected EOF|[[:space:]](502|503|504)[[:space:]]' "$log"; then echo network
   elif grep -Eqi 'permission denied|operation not permitted' "$log"; then echo permissions
   elif grep -Eqi 'checksum mismatch|digest mismatch' "$log"; then echo checksum
-  elif grep -Eq 'error TS[0-9]+|TypeScript' "$log"; then echo frontend-typecheck
+  elif grep -Eq 'error TS[0-9]{3,5}:' "$log"; then echo frontend-typecheck
   elif grep -Eqi 'requires go >=|unsupported go version|cannot find suitable toolchain' "$log"; then echo go-toolchain
   elif grep -Eq '(^|[ /])[^ ]+\.go:[0-9]+(:[0-9]+)?: (undefined|cannot use|not enough arguments|too many arguments|imported and not used|.*redeclared)' "$log"; then echo go-compile
   elif [[ "$gate" = pro-panel-test || "$gate" = core-test ]]; then echo regression-test
   elif [[ "$gate" = build-and-push-candidate ]]; then echo build-or-export
   else echo gate-failed
   fi
+}
+
+# Keep compiler messages and file names private. Emit only bounded identifiers.
+report_ts_errors() {
+  local file row col code fingerprint
+  while read -r file row col code; do
+    fingerprint=$(printf '%s' "$file" | sha256sum | cut -c1-12)
+    printf '::notice title=Compiler diagnostic::target=%s diagnostic=%s unit=%s row=%s col=%s\n' \
+      "$TARGET" "$code" "$fingerprint" "$row" "$col"
+  done < <(sed -nE 's|^.*(src/[A-Za-z0-9_./-]+\.tsx?)\(([0-9]{1,6}),([0-9]{1,5})\): error (TS[0-9]{3,5}):.*$|\1 \2 \3 \4|p' "$1" | sort -u | sed -n '1,5p')
 }
 
 build_component() {
@@ -56,6 +66,7 @@ run_pipeline() {
   gate=$(grep -Ex "release-stage: ($stages)" "$log" | tail -1 | sed 's/^release-stage: //' || true)
   if (( rc != 0 )); then
     kind=$(classify_failure "$log" "$gate")
+    if [[ "$kind" = frontend-typecheck ]]; then report_ts_errors "$log"; fi
     component=not-reported
     if [[ "$gate" = build-and-push-candidate ]]; then component=$(build_component "$log"); fi
     printf '::error title=Release outcome::target=%s mode=%s result=failed gate=%s kind=%s component=%s rc=%d\n' \

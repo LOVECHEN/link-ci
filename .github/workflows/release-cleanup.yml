@@ -67,7 +67,8 @@ jobs:
             for check_id in $check_ids; do
               [[ "$check_id" =~ ^[0-9]+$ ]]
               gh api --paginate "repos/$repo/check-runs/$check_id/annotations?per_page=100" --jq '.[].message' |
-                grep -Ex 'target=[ab] mode=(check|candidate|publish) result=(unchanged|merge-required|passed|failed) gate=(preflight|source-pins|inspect-latest|candidate-lookup|source-preparation|pro-panel-test|core-test|build-and-push-candidate|candidate-labels|platform-smoke|header-fallback|pro-upgrade-v2|pro-upgrade-both|link-upgrade|promote-latest) kind=(none|disk-space|process-killed|rate-limit|registry-auth|network|permissions|checksum|frontend-typecheck|go-toolchain|go-compile|regression-test|build-or-export|gate-failed) component=(not-reported|frontend|builder|ssmu-builder|panel-runtime|linkpro|link) rc=[0-9]{1,3}' || true
+                grep -Ex -e 'target=[ab] mode=(check|candidate|publish) result=(unchanged|merge-required|passed|failed) gate=(preflight|source-pins|inspect-latest|candidate-lookup|source-preparation|pro-panel-test|core-test|build-and-push-candidate|candidate-labels|platform-smoke|header-fallback|pro-upgrade-v2|pro-upgrade-both|link-upgrade|promote-latest) kind=(none|disk-space|process-killed|rate-limit|registry-auth|network|permissions|checksum|frontend-typecheck|go-toolchain|go-compile|regression-test|build-or-export|gate-failed) component=(not-reported|frontend|builder|ssmu-builder|panel-runtime|linkpro|link) rc=[0-9]{1,3}' \
+                  -e 'target=[ab] diagnostic=TS[0-9]{3,5} unit=[a-f0-9]{12} row=[0-9]{1,6} col=[0-9]{1,5}' || true
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
